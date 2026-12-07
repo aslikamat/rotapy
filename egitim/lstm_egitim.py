@@ -15,6 +15,7 @@ Kullanım:
     python lstm_egitim.py --epochs 20 --batch 64
     python lstm_egitim.py --test                       # 3 epoch hızlı test
     python lstm_egitim.py --seed 7                     # farklı seed ile tekrar
+    python lstm_egitim.py --optimizer rmsprop --lr 3e-4 --clipnorm 1.0 --batch 64
 
 Çıktı:
     besiktas_lstm_model/besiktas_lstm.keras  → eğitilmiş model
@@ -264,7 +265,11 @@ def scale_sets(X_train, y_train, X_val, y_val, X_test, y_test,
 # 4. MODEL OLUŞTUR
 # =============================================================================
 
-def build_model(input_shape: tuple):
+OPTIMIZERS = ("adam", "adamw", "rmsprop")
+
+
+def build_model(input_shape: tuple, optimizer: str = "adam",
+                lr: float = 0.001, clipnorm: float | None = None):
     """
     İki katmanlı LSTM + Dropout + Dense çıkış.
     input_shape = (SEQUENCE_LEN, n_features) = (6, 21)
@@ -275,10 +280,21 @@ def build_model(input_shape: tuple):
       - Dropout %20: ezber önler
       - BatchNormalization: eğitimi stabilize eder
       - Dense çıkış: tek sayı (congestion_ratio tahmini)
+
+    Optimizer ayarları (hiperparametre deneyi için; varsayılanlar = eski sabit
+    Adam(learning_rate=0.001), yani parametresiz çağrı davranışı değiştirmez):
+      optimizer : "adam" | "adamw" | "rmsprop"
+      lr        : başlangıç learning rate'i (ReduceLROnPlateau sonra düşürebilir)
+      clipnorm  : gradyan normu bu değeri aşarsa kırpılır; None → kırpma yok
     """
     from tensorflow.keras.models import Sequential
     from tensorflow.keras.layers import LSTM, Dense, Dropout, BatchNormalization
-    from tensorflow.keras.optimizers import Adam
+    from tensorflow.keras.optimizers import Adam, AdamW, RMSprop
+
+    opt_siniflari = {"adam": Adam, "adamw": AdamW, "rmsprop": RMSprop}
+    if optimizer not in opt_siniflari:
+        raise ValueError(f"Bilinmeyen optimizer: '{optimizer}' "
+                         f"(seçenekler: {', '.join(OPTIMIZERS)})")
 
     model = Sequential([
         LSTM(units=64, return_sequences=True, input_shape=input_shape),
@@ -291,7 +307,7 @@ def build_model(input_shape: tuple):
     ])
 
     model.compile(
-        optimizer=Adam(learning_rate=0.001),
+        optimizer=opt_siniflari[optimizer](learning_rate=lr, clipnorm=clipnorm),
         loss="mse",
         metrics=["mae"],
     )
@@ -465,6 +481,12 @@ def main():
     parser.add_argument("--test",   action="store_true",help="3 epoch ile hızlı test")
     parser.add_argument("--seed",   type=int, default=SEED,
                         help=f"rastgelelik seed'i (varsayılan: {SEED})")
+    parser.add_argument("--optimizer", choices=OPTIMIZERS, default="adam",
+                        help="optimizer (varsayılan: adam)")
+    parser.add_argument("--lr",     type=float, default=0.001,
+                        help="başlangıç learning rate'i (varsayılan: 0.001)")
+    parser.add_argument("--clipnorm", type=float, default=None,
+                        help="gradyan kırpma normu (varsayılan: yok)")
     args = parser.parse_args()
 
     if args.test:
@@ -485,6 +507,8 @@ def main():
         tf.config.experimental.enable_op_determinism()
         print(f"\n  TensorFlow : {tf.__version__}")
         print(f"  Seed       : {args.seed}")
+        print(f"  Optimizer  : {args.optimizer} (lr={args.lr}, "
+              f"clipnorm={args.clipnorm}, batch={args.batch})")
         print(f"  Cihaz      : {[d.device_type for d in tf.config.get_visible_devices()]}")
         print(f"  Hedef      : {TARGET_COL}")
         print(f"  Gruplama   : {GROUP_COL}")
@@ -510,7 +534,9 @@ def main():
         X_train, y_train, X_val, y_val, X_test, y_test, scaler_X, scaler_y)
 
     # 5. Model
-    model = build_model(input_shape=(SEQUENCE_LEN, len(FEATURE_COLS)))
+    model = build_model(input_shape=(SEQUENCE_LEN, len(FEATURE_COLS)),
+                        optimizer=args.optimizer, lr=args.lr,
+                        clipnorm=args.clipnorm)
     print(f"\n  Model özeti:")
     model.summary()
 
@@ -521,6 +547,11 @@ def main():
     # 7. Değerlendir
     results, y_pred, y_true = evaluate(model, X_test, y_test, scaler_y, history)
     results["seed"] = args.seed
+    results["optimizer"] = args.optimizer
+    results["lr"] = args.lr
+    results["clipnorm"] = args.clipnorm
+    results["batch_size"] = args.batch
+    results["epochs_run"] = len(history.history["loss"])
 
     # 8. Kaydet
     save_results(model, scaler_X, scaler_y,
