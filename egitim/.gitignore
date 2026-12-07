@@ -1,1 +1,3 @@
 *.csv
+# Grid deneyi sonuçları makale için repoda tutulur
+!grid_sonuclari.csv
