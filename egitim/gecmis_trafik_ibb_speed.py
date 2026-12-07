@@ -334,61 +334,120 @@ def process_month(df: pd.DataFrame, ym: str) -> pd.DataFrame:
 
 
 # =============================================================================
-# EKSİK VERİ TEMİZLEME
+# EKSİK SAATLER (BOŞLUKLAR)
 # =============================================================================
+# İBB verisinde ölçüm olmayan saatler NaN satır olarak değil, HİÇ SATIR OLMADAN
+# gelir. Eski clean_and_fill NaN değer aradığı için hiç devreye girmemişti
+# (trafik_kalite.json: eksik_once = 0). Şimdiki kural (2026-12-08):
+#   - 1-2 saatlik boşluklar: eksik saat SATIRI EKLENİR, hızı hücrenin aynı gün +
+#     aynı saat ortalamasıyla doldurulur (kisa_bosluklari_doldur)
+#   - 3+ saatlik boşluklar: doldurulmaz. Etkisi:
+#       · add_lstm_features: lag'ler zamana göre; eksik saate düşen lag NaN kalır
+#         (birlestirme.py bu satırları atar)
+#       · lstm_egitim.create_sequences: içinde boşluk olan pencereler atlanır
 
-def clean_and_fill(df: pd.DataFrame, target_col: str = "target") -> tuple:
+DOLDURMA_MAX_SAAT = 2      # bu uzunluğa kadar (saat) olan boşluklar doldurulur
+
+def bosluk_istatistikleri(df: pd.DataFrame, group_col: str = "geohash") -> dict:
+    """Hücre bazında ardışık iki ölçüm arasındaki boşlukları uzunluğuna göre sayar
+    (kalite raporu ve makalenin veri bölümü için)."""
+    df = df.sort_values([group_col, "datetime"])
+    fark_saat = (df.groupby(group_col)["datetime"].diff().dropna()
+                 / pd.Timedelta(hours=1))
+    eksik_saat = (fark_saat - 1).clip(lower=0)
+    bosluk = fark_saat[fark_saat > 1]
+    sayac = {
+        "boslugu_olmayan_gecis": int((fark_saat == 1).sum()),
+        "bosluk_1_saat":         int((bosluk == 2).sum()),
+        "bosluk_2_saat":         int((bosluk == 3).sum()),
+        "bosluk_3_24_saat":      int(((bosluk >= 4) & (bosluk <= 25)).sum()),
+        "bosluk_1_7_gun":        int(((bosluk > 25) & (bosluk <= 24 * 7 + 1)).sum()),
+        "bosluk_7_gunden_uzun":  int((bosluk > 24 * 7 + 1).sum()),
+        "toplam_eksik_saat":     int(eksik_saat.sum()),
+    }
+    print(f"  Boşluklar (hücre bazında, eksik saat sayısına göre):")
+    print(f"    1 saat: {sayac['bosluk_1_saat']:,} | 2 saat: {sayac['bosluk_2_saat']:,} | "
+          f"3-24 saat: {sayac['bosluk_3_24_saat']:,} | 1-7 gün: {sayac['bosluk_1_7_gun']:,} | "
+          f">7 gün: {sayac['bosluk_7_gunden_uzun']:,}")
+    print(f"    Toplam eksik saat: {sayac['toplam_eksik_saat']:,}")
+    return sayac
+
+
+def kisa_bosluklari_doldur(df: pd.DataFrame, group_col: str = "geohash",
+                           max_saat: int = DOLDURMA_MAX_SAAT,
+                           ratio: float = 0.70) -> tuple:
     """
-    1. 1-2 saatlik eksiklikleri weekday + geohash ortalamasıyla doldur
-    2. 3+ ardışık eksik saati at
-    Tuple döner: (df, sayac_dict)
+    En fazla `max_saat` uzunluğundaki boşluklar için eksik saat satırlarını
+    ekler ve hızlarını SAAT BAZLI ortalamayla doldurur.
+
+    Doldurma değeri (ilk bulunan):
+      1. hücre + haftanın günü + saat ortalaması  (ör. sxk9s3e, salı, 18:00)
+      2. hücre + saat ortalaması
+      3. hücre ortalaması
+    Ortalamalar SADECE referans dönemden (zamanın ilk `ratio` kadarı — serbest
+    akış hızıyla aynı dönem ≈ train) hesaplanır; val/test bilgisi sızmaz.
+
+    Eklenen satırlar: doldurulmus=True. density / minimum_speed / maximum_speed
+    NaN kalır (ölçülmedi). Dönen: (df, sayaç_sözlüğü)
     """
-    print(f"  Temizlik öncesi : {len(df):,} satır")
+    df = df.copy()
+    df["doldurulmus"] = False
 
-    if target_col not in df.columns or df[target_col].isna().sum() == 0:
-        print(f"  Eksik değer yok, doldurma atlandı.")
-        return df, {"eksik_once": 0, "dolduruldu": 0, "kalan_eksik": 0}
+    t = df["datetime"].sort_values().reset_index(drop=True)
+    sinir = t.iloc[min(len(t) - 1, max(0, int(len(t) * ratio) - 1))]
+    ref = df[df["datetime"] <= sinir]
+    saat_ref = ref["datetime"].dt.hour
+    ort_gun_saat = ref.groupby([ref[group_col], ref["weekday"], saat_ref])["speed"].mean()
+    ort_saat     = ref.groupby([ref[group_col], saat_ref])["speed"].mean()
+    ort_hucre    = ref.groupby(group_col)["speed"].mean()
 
-    eksik_once = df[target_col].isna().sum()
-    group_col  = "geohash" if "geohash" in df.columns else "lat"
+    yeni_parcalar = []
+    for hucre, grp in df.groupby(group_col):
+        zaman = grp["datetime"].sort_values()
+        tam = pd.date_range(zaman.iloc[0], zaman.iloc[-1], freq="h")
+        eksik = tam.difference(pd.DatetimeIndex(zaman))
+        if len(eksik) == 0:
+            continue
+        # Ardışık eksik saatleri bloklara ayır, kısa blokları seç
+        blok = (pd.Series(eksik).diff() != pd.Timedelta(hours=1)).cumsum()
+        uzunluk = blok.map(blok.value_counts())
+        doldur = eksik[(uzunluk <= max_saat).values]
+        if len(doldur) == 0:
+            continue
 
-    ortalama = (
-        df.groupby(["weekday", group_col])[target_col]
-        .mean()
-        .rename("ortalama")
-        .reset_index()
-    )
-    df = df.merge(ortalama, on=["weekday", group_col], how="left")
+        ilk = grp.iloc[0]
+        yeni = pd.DataFrame({"datetime": doldur})
+        yeni["date_hour"]  = yeni["datetime"].dt.strftime("%Y-%m-%d %H")
+        yeni["weekday"]    = yeni["datetime"].dt.weekday.astype(grp["weekday"].dtype)
+        yeni["is_weekend"] = (yeni["weekday"] >= 5).astype(int)
+        for col in ("lat", "lon", group_col):
+            yeni[col] = ilk[col]
 
-    filled = []
-    for loc, grp in df.groupby(group_col):
-        grp = grp.sort_values("datetime").copy()
-        grp["eksik_ardisik"] = (
-            grp[target_col].isna()
-            .astype(int)
-            .groupby((~grp[target_col].isna()).cumsum())
-            .cumsum()
-        )
-        grp = grp[grp["eksik_ardisik"] < 3].copy()
-        mask_eksik = grp[target_col].isna()
-        grp.loc[mask_eksik, target_col] = grp.loc[mask_eksik, "ortalama"]
-        filled.append(grp)
+        saat = yeni["datetime"].dt.hour
+        hiz = pd.Series([ort_gun_saat.get((hucre, g, s), np.nan)
+                         for g, s in zip(yeni["weekday"], saat)])
+        hiz = hiz.fillna(pd.Series([ort_saat.get((hucre, s), np.nan) for s in saat]))
+        hiz = hiz.fillna(ort_hucre.get(hucre, np.nan))
+        yeni["speed"] = hiz.round().values
+        yeni["doldurulmus"] = True
+        yeni_parcalar.append(yeni)
 
-    df = pd.concat(filled, ignore_index=True).drop(
-        columns=["ortalama", "eksik_ardisik"], errors="ignore"
-    )
+    eklenen = sum(len(y) for y in yeni_parcalar)
+    if yeni_parcalar:
+        df = pd.concat([df, *yeni_parcalar], ignore_index=True)
+        df = df.dropna(subset=["speed"])          # hiç ortalaması olmayan hücre (olmamalı)
+    df = df.sort_values(["datetime", group_col]).reset_index(drop=True)
 
-    eksik_sonra = df[target_col].isna().sum()
-    dolduruldu  = eksik_once - eksik_sonra
-
-    print(f"  Dolduruldu      : {dolduruldu:,} eksik değer (ortalama ile)")
-    print(f"  Hâlâ eksik      : {eksik_sonra:,} (3+ ardışık blok atıldı)")
-    print(f"  Temizlik sonrası: {len(df):,} satır")
-
+    print(f"  Doldurulan saat : {eklenen:,} (≤{max_saat} saatlik boşluklar, "
+          f"hücre + gün + saat ortalaması; referans ≤ {sinir})")
+    print(f"  Toplam satır    : {len(df):,}")
     return df, {
-        "eksik_once":  int(eksik_once),
-        "dolduruldu":  int(dolduruldu),
-        "kalan_eksik": int(eksik_sonra),
+        "kural":           f"≤{max_saat} saatlik boşluklar doldurulur, daha uzunlar boş kalır",
+        "yontem":          "hız = hücre + haftanın günü + saat ortalaması "
+                           "(yedek: hücre + saat, hücre)",
+        "referans_sonu":   str(sinir),
+        "doldurulan_saat": int(eklenen),
+        "doldurulmus_sutunu": "doldurulmus=True olan satırlar eklenmiştir",
     }
 
 
@@ -419,6 +478,8 @@ def add_congestion_from_speed(df: pd.DataFrame, q: float = 0.95, ratio: float = 
     t = df["datetime"].sort_values().reset_index(drop=True)
     sinir = t.iloc[min(len(t) - 1, max(0, int(len(t) * ratio) - 1))]
     ref = df["datetime"] <= sinir
+    if "doldurulmus" in df.columns:          # serbest akış sadece ÖLÇÜLMÜŞ hızlardan
+        ref = ref & ~df["doldurulmus"].astype(bool)
     if min_arac > 0:
         if "density" in df.columns:
             ref = ref & (df["density"] >= min_arac)
@@ -492,10 +553,53 @@ def add_congestion_from_speed(df: pd.DataFrame, q: float = 0.95, ratio: float = 
 # LSTM FEATURE MÜHENDİSLİĞİ
 # =============================================================================
 
+LAG_SAATLERI = {"lag_1h": 1, "lag_24h": 24, "lag_7d": 24 * 7}
+
+
+def zaman_bazli_lag(df: pd.DataFrame, deger_col: str = "congestion_ratio",
+                    group_col: str = "geohash") -> pd.DataFrame:
+    """
+    lag_1h / lag_24h / lag_7d / ma_3h sütunlarını ZAMANA GÖRE hesaplar.
+
+    Satır kaydırma (shift) eksik saatlerin üzerinden atlar: boşluk varsa
+    "24 satır önce" ≠ "24 saat önce". Bunun yerine her hücre kendi ilk-son saati
+    arasında tam saatlik takvime genişletilir (eksik saatler NaN), lag'ler bu
+    takvimde alınır, sonra sadece GERÇEK satırlara geri yazılır. Eklenen boş
+    saatler çıktıya girmez.
+
+      lag_Nh : tam N saat önceki değer; o saat eksikse NaN (doldurulmaz)
+      ma_3h  : t, t-1, t-2 saatlerinin MEVCUT değerlerinin ortalaması
+
+    Canlı sistemde de aynı tanım kullanılmalı (eğitim ile tutarlılık).
+    """
+    if (df["datetime"].dt.floor("h") != df["datetime"]).any():
+        raise ValueError("datetime değerleri saat başında değil — zaman bazlı lag için gerekli.")
+    tekrar = int(df.duplicated([group_col, "datetime"]).sum())
+    if tekrar:
+        raise ValueError(f"Aynı ({group_col}, datetime) için {tekrar:,} tekrar eden satır var.")
+
+    sonuc = {ad: np.full(len(df), np.nan) for ad in [*LAG_SAATLERI, "ma_3h"]}
+    konum = pd.Series(np.arange(len(df)), index=df.index)
+
+    for _, grp in df.groupby(group_col):
+        seri = grp.set_index("datetime")[deger_col].sort_index()
+        tam  = seri.reindex(pd.date_range(seri.index.min(), seri.index.max(), freq="h"))
+        hesap = {ad: tam.shift(saat) for ad, saat in LAG_SAATLERI.items()}
+        hesap["ma_3h"] = tam.rolling(3, min_periods=1).mean()
+        satirlar = konum.loc[grp.index].values
+        for ad, s in hesap.items():
+            sonuc[ad][satirlar] = s.reindex(grp["datetime"].values).values
+
+    for ad, deger in sonuc.items():
+        df[ad] = deger
+    return df
+
+
 def add_lstm_features(df: pd.DataFrame) -> pd.DataFrame:
     """
     Döngüsel zaman + lag özellikleri ekler.
-    Lag'ler hedefle AYNI birimde olsun diye congestion_ratio'dan hesaplanır.
+    Lag'ler hedefle AYNI birimde olsun diye congestion_ratio'dan hesaplanır
+    ve ZAMANA GÖRE alınır (zaman_bazli_lag).
     hour sütunu YOK — datetime veya date_hour'dan türetilir.
     """
     df = df.sort_values("datetime").reset_index(drop=True)
@@ -516,13 +620,11 @@ def add_lstm_features(df: pd.DataFrame) -> pd.DataFrame:
     target_col = "congestion_ratio"
     df["target"] = df[target_col]
     group_col    = "geohash" if "geohash" in df.columns else "lat"
-    for loc, grp in df.groupby(group_col):
-        idx = grp.index
-        df.loc[idx, "lag_1h"]  = grp[target_col].shift(1).values
-        df.loc[idx, "lag_24h"] = grp[target_col].shift(24).values
-        df.loc[idx, "lag_7d"]  = grp[target_col].shift(24 * 7).values
-        df.loc[idx, "ma_3h"]   = grp[target_col].rolling(3, min_periods=1).mean().values
+    df = zaman_bazli_lag(df, deger_col=target_col, group_col=group_col)
 
+    for ad in LAG_SAATLERI:
+        print(f"  {ad:<8}: {int(df[ad].isna().sum()):>7,} satırda geçmiş değer yok (NaN — "
+              f"birlestirme.py bu satırları atar)")
     return df
 
 
@@ -628,12 +730,17 @@ def main():
     if "datetime" in merged.columns:
         merged = merged.sort_values("datetime")
 
-    # Temizlik: hedef artık HIZ (eksik hız doldurulur, 3+ ardışık eksik saat atılır)
     if "speed" not in merged.columns or not merged["speed"].notna().any():
         print("\n[HATA] Veride hız sütunu (AVERAGE_SPEED) bulunamadı, congestion hesaplanamaz.")
         return
-    print("\n[Temizlik] Eksik hız verisi dolduruluyor (hedef: speed)...")
-    merged, temizlik_sayac = clean_and_fill(merged, target_col="speed")
+    # Eksik saatler: önce say, sonra ≤2 saatlik boşlukları saat bazlı ortalamayla doldur
+    grup = "geohash" if "geohash" in merged.columns else "lat"
+    print("\n[Boşluklar] Eksik saatler sayılıyor...")
+    bosluk_sayac = bosluk_istatistikleri(merged, group_col=grup)
+    print(f"\n[Doldurma] ≤{DOLDURMA_MAX_SAAT} saatlik boşluklar dolduruluyor (hız)...")
+    merged, doldurma_sayac = kisa_bosluklari_doldur(
+        merged, group_col=grup, ratio=args.freeflow_oran)
+    bosluk_sayac["doldurma"] = doldurma_sayac
 
     # Hıza bağlı congestion_ratio
     print("\n[Congestion] congestion_ratio hızdan hesaplanıyor...")
@@ -678,7 +785,7 @@ def main():
         "haric_satir":             int(haric_satir),
         "besiktas_filtre_sonrasi": int(len(merged)),
         "filtre_orani_pct":        round(len(merged) / max(ham_satir_toplam, 1) * 100, 2),
-        "temizlik":                temizlik_sayac,
+        "bosluklar":               bosluk_sayac,
         "congestion":              congestion_bilgi,
         "final_satir":             int(len(merged)),
         "final_sutun":             int(len(merged.columns)),

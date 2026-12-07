@@ -55,7 +55,7 @@ BURASI = Path(__file__).resolve().parent
 # Denenecek değerler — kombinasyon sayısı = değer sayılarının çarpımı
 GRID = {
     "optimizer": ["adam", "adamw", "rmsprop"],
-    "lr":        [1e-4, 3e-4, 1e-3],
+    "lr":        [0.0001, 0.0003, 0.001],
     "clipnorm":  [None, 1.0, 5.0],      # None → gradyan kırpma yok
     "batch":     [32, 64, 128],
 }
