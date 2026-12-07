@@ -14,6 +14,7 @@ Kullanım:
     python lstm_egitim.py --data lstm_egitim_verisi.parquet
     python lstm_egitim.py --epochs 20 --batch 64
     python lstm_egitim.py --test                       # 3 epoch hızlı test
+    python lstm_egitim.py --seed 7                     # farklı seed ile tekrar
 
 Çıktı:
     besiktas_lstm_model/besiktas_lstm.keras  → eğitilmiş model
@@ -77,6 +78,10 @@ SEQUENCE_LEN = 6
 TRAIN_END = "2023-07-01"   # t <  TRAIN_END            → train  (~%70)
 VAL_END   = "2024-04-01"   # TRAIN_END <= t < VAL_END  → val    (~%14)
                            # VAL_END <= t              → test   (~%16)
+
+# Rastgelelik — başlangıç ağırlıkları, Dropout maskeleri ve batch karıştırma
+# bu seed'e bağlanır; aynı seed + aynı veri → aynı model (--seed ile değişir)
+SEED = 42
 
 
 # =============================================================================
@@ -219,6 +224,7 @@ def split_data(X: np.ndarray, y: np.ndarray, t: np.ndarray) -> tuple:
     X_val,   y_val   = X[va], y[va]
     X_test,  y_test  = X[te], y[te]
 
+    n = len(X)
     print(f"\n[3/5] Veri bölündü (hedef saatin tarihine göre):")
     for ad, m in [("Train", tr), ("Val", va), ("Test", te)]:
         if m.any():
@@ -456,8 +462,9 @@ def main():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch",  type=int, default=32)
     parser.add_argument("--out",    default="besiktas_lstm_model")
-    parser.add_argument("--test",   action="store_true",
-                        help="3 epoch ile hızlı test")
+    parser.add_argument("--test",   action="store_true",help="3 epoch ile hızlı test")
+    parser.add_argument("--seed",   type=int, default=SEED,
+                        help=f"rastgelelik seed'i (varsayılan: {SEED})")
     args = parser.parse_args()
 
     if args.test:
@@ -466,7 +473,19 @@ def main():
 
     try:
         import tensorflow as tf
+        # GPU kapalı — Apple M2'de tensorflow-metal ile LSTM eğitimi bozuluyor
+        # (loss ~3.5 ve artıyor, test MAE 0.33) ve CPU'dan ~7.5x yavaş;
+        # CPU'da aynı eğitim doğru sonuç veriyor (ölçüm: 2026-12-06).
+        # TF cihazları başlatmadan ÖNCE çağrılmalı.
+        tf.config.set_visible_devices([], "GPU")
+        # Python random + NumPy + TensorFlow seed'lerini birlikte sabitler:
+        # başlangıç ağırlıkları, Dropout maskeleri, fit() içindeki karıştırma
+        tf.keras.utils.set_random_seed(args.seed)
+        # Aynı seed'de işlemlerin de birebir aynı sonucu vermesi için
+        tf.config.experimental.enable_op_determinism()
         print(f"\n  TensorFlow : {tf.__version__}")
+        print(f"  Seed       : {args.seed}")
+        print(f"  Cihaz      : {[d.device_type for d in tf.config.get_visible_devices()]}")
         print(f"  Hedef      : {TARGET_COL}")
         print(f"  Gruplama   : {GROUP_COL}")
         print(f"  Sequence   : {SEQUENCE_LEN} saat")
@@ -501,6 +520,7 @@ def main():
 
     # 7. Değerlendir
     results, y_pred, y_true = evaluate(model, X_test, y_test, scaler_y, history)
+    results["seed"] = args.seed
 
     # 8. Kaydet
     save_results(model, scaler_X, scaler_y,
