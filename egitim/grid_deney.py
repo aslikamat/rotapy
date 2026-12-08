@@ -11,10 +11,10 @@ son eğitim aynı modeli ve aynı veriyi kullanır.
 Kullanım:
   Aşama 1 — tüm grid, tek seed (varsayılan seed 5):
       python grid_deney.py
-  Aşama 2 — aşama 1'in en iyi 5 ayarı, 5 farklı seed ile:
-      python grid_deney.py --top 5 --seeds 5 17 42 123 2027
-      (seed 5 aşama 1'de zaten eğitildi, tekrar eğitilmez. Diğer seed'ler
-      örnektir; sonuçları görmeden önce belirleyip değiştirmeyin.)
+  Aşama 2 — aşama 1'in en iyi 5 ayarı, 3 farklı seed ile:
+      python grid_deney.py --top 5 --seeds 5 17 42
+      (seed 5 aşama 1'de zaten eğitildi, tekrar eğitilmez. 17 ve 42
+      örnektir; aşama 2'den önce belirleyip sonra değiştirmeyin.)
 
   Paralel (4 süreç; her biri işlerin farklı dörtte birini alır):
       python grid_deney.py --parca 0/4 &
