@@ -64,6 +64,10 @@ FEATURE_COLS = [
 # Hedef değişken — DB şeması: congestion_ratio (eski: density)
 TARGET_COL = "congestion_ratio"
 
+# Senaryo MAE'leri — proje önerisi: hata "kriz senaryolarında dahi" %20 altı.
+# Hedef saatte bu bayrak True olan örneklerde MAE ayrıca hesaplanır.
+SENARYO_COLS = {"etkinlik": "is_event_time", "kotu_hava": "is_bad_weather"}
+
 # Gruplama anahtarı — DB şeması: geohash (eski: location)
 GROUP_COL = "geohash"
 
@@ -137,7 +141,7 @@ def load_and_prepare(path: str) -> pd.DataFrame:
 # 2. SEQUENCE OLUŞTUR
 # =============================================================================
 
-def create_sequences(df: pd.DataFrame) -> tuple:
+def create_sequences(df: pd.DataFrame, ek_cols: list[str] = ()) -> tuple:
     """
     LSTM için (X, y, t) üçlüleri oluşturur. Ölçekleme YAPMAZ — ölçekleyiciler
     bölmeden sonra sadece train kümesine uydurulur (scale_sets).
@@ -150,10 +154,15 @@ def create_sequences(df: pd.DataFrame) -> tuple:
     Veride saat boşlukları var (eksik saatler/aylar). Pencere + hedef
     ARDIŞIK saatler değilse (hedef saat − ilk saat ≠ SEQUENCE_LEN saat)
     o örnek atlanır; böylece her pencere gerçekten kesintisiz 6 saattir.
+
+    ek_cols verilirse (ör. SENARYO_COLS) 4. değer olarak bu sütunların
+    HEDEF SAATTEKİ değerleri de döner (DataFrame, y ile aynı sırada).
+    Etkinlik / kötü hava saatlerindeki MAE bunlarla hesaplanır.
     """
     print(f"\n[2/5] Sequence oluşturuluyor (pencere: {SEQUENCE_LEN} saat)...")
 
     X_all, y_all, t_all = [], [], []
+    ek_all = {c: [] for c in ek_cols}
     atlanan = 0
     beklenen = np.timedelta64(SEQUENCE_LEN, "h")
 
@@ -169,6 +178,7 @@ def create_sequences(df: pd.DataFrame) -> tuple:
         features = loc_df[FEATURE_COLS].values.astype(np.float32)
         targets  = loc_df[TARGET_COL].values.astype(np.float32)
         times    = loc_df["datetime"].values
+        ekler    = {c: loc_df[c].values for c in ek_cols}
 
         for i in range(SEQUENCE_LEN, len(loc_df)):
             # Saatler hücre içinde benzersiz ve sıralı → aralık tam 6 saatse
@@ -179,6 +189,8 @@ def create_sequences(df: pd.DataFrame) -> tuple:
             X_all.append(features[i - SEQUENCE_LEN:i])
             y_all.append(targets[i])
             t_all.append(times[i])
+            for c in ek_cols:
+                ek_all[c].append(ekler[c][i])
 
     if not X_all:
         raise ValueError(
@@ -197,12 +209,22 @@ def create_sequences(df: pd.DataFrame) -> tuple:
     print(f"  Boşluklu pencere atlandı: {atlanan:,} / {toplam:,} "
           f"(%{atlanan / max(toplam, 1) * 100:.1f})")
 
+    if ek_cols:
+        return X, y, t, pd.DataFrame(ek_all)
     return X, y, t
 
 
 # =============================================================================
 # 3. TRAIN / VAL / TEST AYIR — ZAMANA GÖRE SIRALI
 # =============================================================================
+
+def kume_maskeleri(t: np.ndarray) -> tuple:
+    """Hedef saate göre train / val / test maskeleri (True/False dizileri)."""
+    tr = t <  np.datetime64(TRAIN_END)
+    va = (t >= np.datetime64(TRAIN_END)) & (t < np.datetime64(VAL_END))
+    te = t >= np.datetime64(VAL_END)
+    return tr, va, te
+
 
 def split_data(X: np.ndarray, y: np.ndarray, t: np.ndarray) -> tuple:
     """
@@ -217,9 +239,7 @@ def split_data(X: np.ndarray, y: np.ndarray, t: np.ndarray) -> tuple:
     Val    TRAIN_END <= t < VAL_END  → her epoch sonunda kontrol, EarlyStopping
     Test   VAL_END <= t              → model hiç görmedi, gerçek MAE buradan
     """
-    tr = t <  np.datetime64(TRAIN_END)
-    va = (t >= np.datetime64(TRAIN_END)) & (t < np.datetime64(VAL_END))
-    te = t >= np.datetime64(VAL_END)
+    tr, va, te = kume_maskeleri(t)
 
     X_train, y_train = X[tr], y[tr]
     X_val,   y_val   = X[va], y[va]
@@ -360,7 +380,20 @@ def train(model, X_train, y_train, X_val, y_val,
 # 6. DEĞERLENDİR
 # =============================================================================
 
-def evaluate(model, X_test, y_test, scaler_y, history):
+def senaryo_mae(mutlak_hata: np.ndarray, senaryo: pd.DataFrame) -> dict:
+    """Etkinlik / kötü hava saatlerindeki MAE ve örnek sayısı.
+    mutlak_hata ve senaryo aynı örnekler, aynı sırada olmalı."""
+    mutlak_hata = np.asarray(mutlak_hata).ravel()
+    sonuc = {}
+    for ad, sutun in SENARYO_COLS.items():
+        maske = senaryo[sutun].to_numpy(dtype=bool)
+        sonuc[f"mae_{ad}"] = (round(float(mutlak_hata[maske].mean()), 4)
+                              if maske.any() else None)
+        sonuc[f"n_{ad}"] = int(maske.sum())
+    return sonuc
+
+
+def evaluate(model, X_test, y_test, scaler_y, senaryo: pd.DataFrame):
     print(f"\n[5/5] Model değerlendiriliyor (test seti)...")
 
     y_pred_scaled = model.predict(X_test, verbose=0)
@@ -369,16 +402,19 @@ def evaluate(model, X_test, y_test, scaler_y, history):
 
     mae  = mean_absolute_error(y_true, y_pred)
     rmse = np.sqrt(mean_squared_error(y_true, y_pred))
-    mape = np.mean(np.abs((y_true - y_pred) / np.maximum(y_true, 0.01))) * 100
+    senaryolar = senaryo_mae(np.abs(y_pred - y_true), senaryo)
 
-    # congestion_ratio 0-1 arası → hata oranı doğrudan yüzde olarak yorumlanır
-    hata_orani   = mae * 100   # 0.05 MAE → %5 hata
-    hedefe_ulasi = hata_orani < 20
+    # congestion_ratio 0-1 arası → MAE doğrudan yüzde olarak yorumlanır
+    # (0.05 MAE → %5 hata). Hedef: genel, etkinlik ve kötü hava MAE'lerinin
+    # hepsi %20'nin altında.
+    hata_orani   = mae * 100
+    kontrol      = [mae] + [senaryolar[f"mae_{ad}"] for ad in SENARYO_COLS]
+    hedefe_ulasi = all(m < 0.20 for m in kontrol if m is not None)
 
     results = {
         "mae":           round(float(mae), 4),
         "rmse":          round(float(rmse), 4),
-        "mape":          round(float(mape), 2),
+        **senaryolar,
         "hata_orani_pct": round(float(hata_orani), 2),
         "hedef_mae20":   hedefe_ulasi,
         "test_ornekler": int(len(y_test)),
@@ -393,9 +429,13 @@ def evaluate(model, X_test, y_test, scaler_y, history):
     print(f"  {'='*50}")
     print(f"  MAE              : {mae:.4f}  (congestion birim)")
     print(f"  RMSE             : {rmse:.4f}")
-    print(f"  MAPE             : %{mape:.2f}")
+    for ad, etiket in [("etkinlik", "MAE (etkinlik)"), ("kotu_hava", "MAE (kötü hava)")]:
+        m = senaryolar[f"mae_{ad}"]
+        deger = f"{m:.4f}" if m is not None else "—"
+        print(f"  {etiket:<17}: {deger}  ({senaryolar[f'n_{ad}']:,} örnek)")
     print(f"  Hata oranı       : %{hata_orani:.2f}")
-    print(f"  Hedef (%20 altı) : {'✅ BAŞARILI' if hedefe_ulasi else '❌ Henüz değil'}")
+    print(f"  Hedef (%20 altı) : {'✅ BAŞARILI' if hedefe_ulasi else '❌ Henüz değil'}"
+          f"  (genel + etkinlik + kötü hava)")
     print(f"  {'='*50}")
 
     return results, y_pred, y_true
@@ -526,10 +566,13 @@ def main():
     scaler_y = MinMaxScaler()
 
     # 3. Sequence (ölçeklenmemiş) + her örneğin hedef saati
-    X, y, t = create_sequences(df)
+    #    + hedef saatteki etkinlik / kötü hava bayrakları (senaryo MAE'leri için)
+    X, y, t, senaryo = create_sequences(df, ek_cols=list(SENARYO_COLS.values()))
 
     # 4. Tarihe göre böl, SONRA ölçekle (ölçekleyiciler sadece train'i görür)
     X_train, y_train, X_val, y_val, X_test, y_test = split_data(X, y, t)
+    _, _, test_maskesi = kume_maskeleri(t)
+    senaryo_test = senaryo[test_maskesi].reset_index(drop=True)
     X_train, y_train, X_val, y_val, X_test, y_test = scale_sets(
         X_train, y_train, X_val, y_val, X_test, y_test, scaler_X, scaler_y)
 
@@ -545,7 +588,7 @@ def main():
                     epochs=args.epochs, batch_size=args.batch)
 
     # 7. Değerlendir
-    results, y_pred, y_true = evaluate(model, X_test, y_test, scaler_y, history)
+    results, y_pred, y_true = evaluate(model, X_test, y_test, scaler_y, senaryo_test)
     results["seed"] = args.seed
     results["optimizer"] = args.optimizer
     results["lr"] = args.lr

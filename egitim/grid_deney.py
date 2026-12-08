@@ -27,9 +27,7 @@ Kullanım:
 
   Mac'in uyumasını engellemek için komutun başına: caffeinate -i
 
-Çıktılar:
-  grid_sonuclari.csv          → her eğitim için bir satır (val hataları, ortam)
-  grid_sonuclari_egriler.csv  → her eğitimin epoch epoch öğrenme eğrisi
+Çıktı: grid_sonuclari.csv → her eğitim için bir satır (ayar + val hataları)
 
 Yarıda kalırsa: aynı komutu tekrar çalıştırın. CSV'de sonucu olan
 eğitimler atlanır, kalanlardan devam edilir.
@@ -40,7 +38,6 @@ import fcntl
 import itertools
 import time
 import warnings
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -66,22 +63,12 @@ GRID = {
 MAX_EPOCHS = 30     # EarlyStopping genelde daha önce durdurur
 PATIENCE   = 5      # lstm_egitim.py ile aynı
 
-# İstanbul trafiğinin zirve saatleri (hedef saatin saati): 07–10 ve 17–20
-ZIRVE_SAATLER = [7, 8, 9, 17, 18, 19]
-
-# Sonuç CSV'si — her eğitim için bir satır
+# Sonuç CSV'si — her eğitim için bir satır. Hatalar val kümesinde, orijinal
+# birimde (congestion_ratio). Etkinlik / kötü hava: hedef saatte o durum
+# varken yapılan tahminlerin MAE'si (proje önerisi: kriz anlarında da %20 altı).
 SUTUNLAR = ["optimizer", "lr", "clipnorm", "batch", "seed",
-            "val_mae", "val_rmse", "val_r2", "val_mae_zirve", "val_p95_hata",
-            "train_mae", "en_iyi_epoch", "epochs_run", "sure_sn",
-            "git_commit", "veri_satir", "tf_surumu", "zaman"]
-
-# Öğrenme eğrileri CSV'si — her eğitimin her epoch'u için bir satır.
-# loss: ölçeklenmiş değerler üzerinde MSE (modelin optimize ettiği değer).
-# mae : orijinal birimde (congestion_ratio). train_* değerleri epoch boyunca
-#       Dropout açıkken toplanan ortalamadır, bu yüzden gerçek train hatasından
-#       biraz yüksek görünür; gerçek değer sonuç CSV'sindeki train_mae'dir.
-EGRI_SUTUNLARI = ["optimizer", "lr", "clipnorm", "batch", "seed", "epoch",
-                  "train_loss", "val_loss", "train_mae", "val_mae"]
+            "val_mae", "val_rmse", "val_mae_etkinlik", "val_mae_kotu_hava",
+            "en_iyi_epoch", "epochs_run", "sure_sn"]
 
 
 # =============================================================================
@@ -102,28 +89,14 @@ def sonuclari_oku(csv_yolu: Path) -> pd.DataFrame:
     return pd.read_csv(csv_yolu)
 
 
-def csv_ekle(csv_yolu: Path, satirlar: list[dict], sutunlar: list[str]):
-    """CSV'ye satır(lar) ekler. Paralel süreçler aynı anda yazıp satırları
+def sonuc_ekle(csv_yolu: Path, satir: dict):
+    """CSV'ye bir satır ekler. Paralel süreçler aynı anda yazıp satırları
     karıştırmasın diye dosya kilitlenir (dosya kapanınca kilit kalkar)."""
     with open(csv_yolu, "a", encoding="utf-8") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         baslik_yaz = f.tell() == 0          # dosya boşsa sütun adlarını da yaz
-        pd.DataFrame(satirlar, columns=sutunlar).to_csv(
+        pd.DataFrame([satir], columns=SUTUNLAR).to_csv(
             f, header=baslik_yaz, index=False)
-
-
-def git_surumu() -> str:
-    """Kodun git commit'i; commit edilmemiş değişiklik varsa '+degisik' eklenir."""
-    import subprocess
-    try:
-        commit = subprocess.run(["git", "-C", str(BURASI), "rev-parse", "--short", "HEAD"],
-                                capture_output=True, text=True, check=True).stdout.strip()
-        degisik = subprocess.run(["git", "-C", str(BURASI), "status", "--porcelain",
-                                  "--untracked-files=no"],
-                                 capture_output=True, text=True, check=True).stdout.strip()
-        return commit + ("+degisik" if degisik else "")
-    except Exception:
-        return "bilinmiyor"
 
 
 def ayar_ortalamalari(df: pd.DataFrame) -> pd.DataFrame:
@@ -173,30 +146,27 @@ def veriyi_hazirla(veri_yolu: str) -> dict:
     """lstm_egitim.py ile aynı adımlar. Test kümesi kullanılmaz."""
     from sklearn.preprocessing import MinMaxScaler
     from lstm_egitim import (load_and_prepare, create_sequences, split_data,
-                             scale_sets, TRAIN_END, VAL_END)
+                             scale_sets, kume_maskeleri, SENARYO_COLS)
 
     df = load_and_prepare(veri_yolu)
-    veri_satir = len(df)
-    X, y, t = create_sequences(df)
+    # + hedef saatteki etkinlik / kötü hava bayrakları (senaryo MAE'leri için)
+    X, y, t, senaryo = create_sequences(df, ek_cols=list(SENARYO_COLS.values()))
     X_tr, y_tr, X_va, y_va, X_te, y_te = split_data(X, y, t)
     sx, sy = MinMaxScaler(), MinMaxScaler()
     X_tr, y_tr, X_va, y_va, _, _ = scale_sets(X_tr, y_tr, X_va, y_va, X_te, y_te, sx, sy)
 
-    # Val örneklerinin hedef saatleri (split_data'daki val koşuluyla aynı) →
-    # zirve saat MAE'si için
-    val_maskesi = (t >= np.datetime64(TRAIN_END)) & (t < np.datetime64(VAL_END))
-    val_saat = pd.DatetimeIndex(t[val_maskesi]).hour.to_numpy()
-    assert len(val_saat) == len(y_va)
+    # Val örneklerinin senaryo bayrakları (val ile aynı sırada)
+    _, val_maskesi, _ = kume_maskeleri(t)
+    senaryo_val = senaryo[val_maskesi].reset_index(drop=True)
+    assert len(senaryo_val) == len(y_va)
 
     return {"X_train": X_tr, "y_train": y_tr, "X_val": X_va, "y_val": y_va,
-            "scaler_y": sy, "val_zirve": np.isin(val_saat, ZIRVE_SAATLER),
-            "veri_satir": veri_satir}
+            "scaler_y": sy, "senaryo_val": senaryo_val}
 
 
-def bir_egitim(ayar: dict, seed: int, veri: dict, epochs: int) -> tuple[dict, list[dict]]:
-    """Bir ayarı eğitir. Döndürür: (sonuç satırı, öğrenme eğrisi satırları)."""
+def bir_egitim(ayar: dict, seed: int, veri: dict, epochs: int) -> dict:
     import tensorflow as tf
-    from lstm_egitim import build_model, SEQUENCE_LEN, FEATURE_COLS
+    from lstm_egitim import build_model, senaryo_mae, SEQUENCE_LEN, FEATURE_COLS
 
     tf.keras.backend.clear_session()        # önceki modeli bellekten at
     tf.keras.utils.set_random_seed(seed)    # ağırlıklar, Dropout, karıştırma
@@ -223,44 +193,23 @@ def bir_egitim(ayar: dict, seed: int, veri: dict, epochs: int) -> tuple[dict, li
     # Hatalar orijinal birimde (congestion_ratio, 0-1). Model burada en iyi
     # epoch'un ağırlıklarında (restore_best_weights).
     sy = veri["scaler_y"]
+    tahmin = sy.inverse_transform(model.predict(veri["X_val"], verbose=0, batch_size=4096))
+    gercek = sy.inverse_transform(veri["y_val"])
+    hata = (tahmin - gercek).ravel()
+    senaryolar = senaryo_mae(np.abs(hata), veri["senaryo_val"])
 
-    def tahmin_hatasi(X, y):
-        tahmin = sy.inverse_transform(model.predict(X, verbose=0, batch_size=4096))
-        gercek = sy.inverse_transform(y)
-        return (tahmin - gercek).ravel(), gercek.ravel()
-
-    hata, gercek = tahmin_hatasi(veri["X_val"], veri["y_val"])
-    train_hata, _ = tahmin_hatasi(veri["X_train"], veri["y_train"])
-    mutlak = np.abs(hata)
-    r2 = 1 - np.sum(hata ** 2) / np.sum((gercek - gercek.mean()) ** 2)
-
-    gecmis = gecmis.history
-    val_loss = gecmis["val_loss"]
-    sonuc = {
+    val_loss = gecmis.history["val_loss"]
+    return {
         **ayar,
-        "seed":          seed,
-        "val_mae":       round(float(mutlak.mean()), 6),
-        "val_rmse":      round(float(np.sqrt(np.mean(hata ** 2))), 6),
-        "val_r2":        round(float(r2), 6),
-        "val_mae_zirve": round(float(mutlak[veri["val_zirve"]].mean()), 6),
-        "val_p95_hata":  round(float(np.percentile(mutlak, 95)), 6),
-        "train_mae":     round(float(np.mean(np.abs(train_hata))), 6),
-        "en_iyi_epoch":  int(np.argmin(val_loss)) + 1,
-        "epochs_run":    len(val_loss),
-        "sure_sn":       round(sure),
-        "zaman":         datetime.now().isoformat(timespec="seconds"),
+        "seed":              seed,
+        "val_mae":           round(float(np.mean(np.abs(hata))), 6),
+        "val_rmse":          round(float(np.sqrt(np.mean(hata ** 2))), 6),
+        "val_mae_etkinlik":  senaryolar["mae_etkinlik"],
+        "val_mae_kotu_hava": senaryolar["mae_kotu_hava"],
+        "en_iyi_epoch":      int(np.argmin(val_loss)) + 1,
+        "epochs_run":        len(val_loss),
+        "sure_sn":           round(sure),
     }
-
-    # Öğrenme eğrisi: Keras'ın MAE'si ölçeklenmiş birimde → orijinale çevir
-    # (MinMaxScaler doğrusal: orijinal = ölçekli / scale_)
-    olcek = float(sy.scale_[0])
-    egri = [{**ayar, "seed": seed, "epoch": e + 1,
-             "train_loss": round(gecmis["loss"][e], 8),
-             "val_loss":   round(gecmis["val_loss"][e], 8),
-             "train_mae":  round(gecmis["mae"][e] / olcek, 6),
-             "val_mae":    round(gecmis["val_mae"][e] / olcek, 6)}
-            for e in range(len(val_loss))]
-    return sonuc, egri
 
 
 # =============================================================================
@@ -334,13 +283,6 @@ def main():
     # 5) Veri bir kez hazırlanır, tüm eğitimler aynı veriyi kullanır
     veri = veriyi_hazirla(args.data)
 
-    # Her satıra yazılacak ortam bilgisi (tekrarlanabilirlik için)
-    ortam = {"git_commit": git_surumu(), "veri_satir": veri["veri_satir"],
-             "tf_surumu": tf.__version__}
-    egri_yolu = csv_yolu.with_name(csv_yolu.stem + "_egriler.csv")
-    print(f"  Ortam      : {ortam}")
-    print(f"  Eğriler    : {egri_yolu}")
-
     # 6) Eğitimler
     print(f"\n  Deney başlıyor — {len(kalan)} eğitim\n")
     baslangic = time.time()
@@ -349,12 +291,11 @@ def main():
                   f"clip={str(ayar['clipnorm']):<4} batch={ayar['batch']:<4} seed={seed}")
         print(f"  [{n:>3}/{len(kalan)}] {etiket} ...", end="", flush=True)
         try:
-            satir, egri = bir_egitim(ayar, seed, veri, args.epochs)
+            satir = bir_egitim(ayar, seed, veri, args.epochs)
         except Exception as e:                 # bir ayar hata verirse deney sürsün
             print(f"  HATA: {e}")
             continue
-        csv_ekle(csv_yolu, [{**satir, **ortam}], SUTUNLAR)
-        csv_ekle(egri_yolu, egri, EGRI_SUTUNLARI)
+        sonuc_ekle(csv_yolu, satir)
 
         gecen = time.time() - baslangic
         kalan_sn = gecen / n * (len(kalan) - n)
