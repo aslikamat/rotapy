@@ -22,7 +22,8 @@ Kullanım:
     besiktas_lstm_model/scaler_X.pkl         → feature scaler (inference için)
     besiktas_lstm_model/scaler_y.pkl         → hedef scaler (inference için)
     besiktas_lstm_model/egitim_grafigi.png   → loss + tahmin grafiği
-    besiktas_lstm_model/model_sonuclari.json → MAE, RMSE raporu
+    besiktas_lstm_model/model_sonuclari.json → MAE, RMSE, etkinlik / kötü hava
+                                               MAE'si, naif karşılaştırma
 """
 
 import pandas as pd
@@ -67,6 +68,11 @@ TARGET_COL = "congestion_ratio"
 # Senaryo MAE'leri — proje önerisi: hata "kriz senaryolarında dahi" %20 altı.
 # Hedef saatte bu bayrak True olan örneklerde MAE ayrıca hesaplanır.
 SENARYO_COLS = {"etkinlik": "is_event_time", "kotu_hava": "is_bad_weather"}
+
+# Naif karşılaştırma — model yerine hedef saatin lag değeri tahmin olarak
+# kullanılır (lag_1h: 1 saat önce, lag_24h: dün aynı saat, lag_7d: geçen hafta
+# aynı gün ve saat). LSTM bu basit kurallardan iyi olmalı.
+NAIF_COLS = ["lag_1h", "lag_24h", "lag_7d"]
 
 # Gruplama anahtarı — DB şeması: geohash (eski: location)
 GROUP_COL = "geohash"
@@ -393,7 +399,9 @@ def senaryo_mae(mutlak_hata: np.ndarray, senaryo: pd.DataFrame) -> dict:
     return sonuc
 
 
-def evaluate(model, X_test, y_test, scaler_y, senaryo: pd.DataFrame):
+def evaluate(model, X_test, y_test, scaler_y, ek: pd.DataFrame):
+    """ek: test örneklerinin hedef saatteki SENARYO_COLS ve NAIF_COLS değerleri
+    (X_test ile aynı sırada)."""
     print(f"\n[5/5] Model değerlendiriliyor (test seti)...")
 
     y_pred_scaled = model.predict(X_test, verbose=0)
@@ -402,7 +410,19 @@ def evaluate(model, X_test, y_test, scaler_y, senaryo: pd.DataFrame):
 
     mae  = mean_absolute_error(y_true, y_pred)
     rmse = np.sqrt(mean_squared_error(y_true, y_pred))
-    senaryolar = senaryo_mae(np.abs(y_pred - y_true), senaryo)
+    senaryolar = senaryo_mae(np.abs(y_pred - y_true), ek)
+
+    # Naif tahminler: aynı test örneklerinde, aynı üç MAE
+    naif = {}
+    for sutun in NAIF_COLS:
+        tahmin = ek[sutun].to_numpy(dtype=float)
+        if np.isnan(tahmin).any():
+            raise ValueError(f"Naif karşılaştırma: test örneklerinde boş {sutun} var")
+        mutlak = np.abs(tahmin - y_true.ravel())
+        s = senaryo_mae(mutlak, ek)
+        naif[sutun] = {"mae": round(float(mutlak.mean()), 4),
+                       "mae_etkinlik": s["mae_etkinlik"],
+                       "mae_kotu_hava": s["mae_kotu_hava"]}
 
     # congestion_ratio 0-1 arası → MAE doğrudan yüzde olarak yorumlanır
     # (0.05 MAE → %5 hata). Hedef: genel, etkinlik ve kötü hava MAE'lerinin
@@ -415,6 +435,7 @@ def evaluate(model, X_test, y_test, scaler_y, senaryo: pd.DataFrame):
         "mae":           round(float(mae), 4),
         "rmse":          round(float(rmse), 4),
         **senaryolar,
+        "naif":          naif,
         "hata_orani_pct": round(float(hata_orani), 2),
         "hedef_mae20":   hedefe_ulasi,
         "test_ornekler": int(len(y_test)),
@@ -436,6 +457,24 @@ def evaluate(model, X_test, y_test, scaler_y, senaryo: pd.DataFrame):
     print(f"  Hata oranı       : %{hata_orani:.2f}")
     print(f"  Hedef (%20 altı) : {'✅ BAŞARILI' if hedefe_ulasi else '❌ Henüz değil'}"
           f"  (genel + etkinlik + kötü hava)")
+    print(f"  {'='*50}")
+
+    # Karşılaştırma tablosu (test MAE)
+    def yaz(etiket, genel, etkinlik, kotu_hava):
+        hucre = lambda m: f"{m:>10.4f}" if m is not None else f"{'—':>10}"
+        print(f"  {etiket:<14}{hucre(genel)}{hucre(etkinlik)}{hucre(kotu_hava)}")
+
+    print(f"\n  NAİF KARŞILAŞTIRMA (test MAE — düşük daha iyi)")
+    print(f"  {'':<14}{'Genel':>10}{'Etkinlik':>10}{'Kötü hava':>10}")
+    for sutun in reversed(NAIF_COLS):
+        n = naif[sutun]
+        yaz(f"Naif {sutun}", n["mae"], n["mae_etkinlik"], n["mae_kotu_hava"])
+    yaz("LSTM", results["mae"], senaryolar["mae_etkinlik"], senaryolar["mae_kotu_hava"])
+
+    en_iyi = min(NAIF_COLS, key=lambda c: naif[c]["mae"])
+    iyilesme = (1 - results["mae"] / naif[en_iyi]["mae"]) * 100
+    print(f"\n  En iyi naif tahmin: {en_iyi} — LSTM genel MAE'yi %{iyilesme:.1f} "
+          f"{'azaltıyor' if iyilesme >= 0 else 'ARTIRIYOR (naiften kötü)'}")
     print(f"  {'='*50}")
 
     return results, y_pred, y_true
@@ -566,13 +605,14 @@ def main():
     scaler_y = MinMaxScaler()
 
     # 3. Sequence (ölçeklenmemiş) + her örneğin hedef saati
-    #    + hedef saatteki etkinlik / kötü hava bayrakları (senaryo MAE'leri için)
-    X, y, t, senaryo = create_sequences(df, ek_cols=list(SENARYO_COLS.values()))
+    #    + hedef saatteki etkinlik / kötü hava bayrakları ve lag değerleri
+    #      (senaryo MAE'leri ve naif karşılaştırma için)
+    X, y, t, ek = create_sequences(df, ek_cols=list(SENARYO_COLS.values()) + NAIF_COLS)
 
     # 4. Tarihe göre böl, SONRA ölçekle (ölçekleyiciler sadece train'i görür)
     X_train, y_train, X_val, y_val, X_test, y_test = split_data(X, y, t)
     _, _, test_maskesi = kume_maskeleri(t)
-    senaryo_test = senaryo[test_maskesi].reset_index(drop=True)
+    ek_test = ek[test_maskesi].reset_index(drop=True)
     X_train, y_train, X_val, y_val, X_test, y_test = scale_sets(
         X_train, y_train, X_val, y_val, X_test, y_test, scaler_X, scaler_y)
 
@@ -588,7 +628,7 @@ def main():
                     epochs=args.epochs, batch_size=args.batch)
 
     # 7. Değerlendir
-    results, y_pred, y_true = evaluate(model, X_test, y_test, scaler_y, senaryo_test)
+    results, y_pred, y_true = evaluate(model, X_test, y_test, scaler_y, ek_test)
     results["seed"] = args.seed
     results["optimizer"] = args.optimizer
     results["lr"] = args.lr
