@@ -13,8 +13,9 @@ Kullanım:
       python grid_deney.py
   Aşama 2 — aşama 1'in en iyi 5 ayarı, 3 farklı seed ile:
       python grid_deney.py --top 5 --seeds 5 17 42
-      (seed 5 aşama 1'de zaten eğitildi, tekrar eğitilmez. 17 ve 42
-      örnektir; aşama 2'den önce belirleyip sonra değiştirmeyin.)
+      (İLK seed aşama 1'in seed'i olmalı: en iyi 5 ayar onun sonuçlarına göre
+      seçilir ve o seed tekrar eğitilmez. 17 ve 42 örnektir; aşama 2'den önce
+      belirleyip sonra değiştirmeyin.)
 
   Paralel (4 süreç; her biri işlerin farklı dörtte birini alır):
       python grid_deney.py --parca 0/4 &
@@ -120,16 +121,27 @@ def ozet_yazdir(csv_yolu: Path, n: int = 10):
 # İŞ LİSTESİ — hangi (ayar, seed) eğitilecek?
 # =============================================================================
 
+def ayarlari_sec_tum() -> list[dict]:
+    """GRID'in tüm kombinasyonları."""
+    return [dict(zip(GRID, degerler))
+            for degerler in itertools.product(*GRID.values())]
+
+
 def ayarlari_sec(args, csv_yolu: Path) -> list[dict]:
     # Aşama 1: GRID'in tüm kombinasyonları
     if not args.top:
-        return [dict(zip(GRID, degerler))
-                for degerler in itertools.product(*GRID.values())]
+        return ayarlari_sec_tum()
 
-    # Aşama 2: CSV'deki en iyi K ayar
+    # Aşama 2: aşama 1'in en iyi K ayarı. Seçim SADECE --seeds'deki ilk seed'in
+    # (aşama 1 seed'i) sonuçlarına göre yapılır; böylece aşama 2 yarıda kalıp
+    # yeniden başlatılsa da, eklenen yeni seed'ler sıralamayı değiştirmez ve
+    # hep aynı K ayar seçilir.
     df = sonuclari_oku(csv_yolu)
+    asama1_seed = args.seeds[0]
+    df = df[df["seed"] == asama1_seed]
     if df.empty:
-        raise SystemExit(f"[HATA] {csv_yolu} boş — önce aşama 1'i çalıştırın.")
+        raise SystemExit(f"[HATA] {csv_yolu} içinde seed {asama1_seed} sonucu yok — "
+                         f"--seeds'in ilk değeri aşama 1'in seed'i olmalı.")
     en_iyiler = ayar_ortalamalari(df).head(args.top).reset_index()
     return [{"optimizer": r.optimizer,
              "lr":        r.lr,
@@ -255,18 +267,23 @@ def main():
                  for satir in sonuclari_oku(csv_yolu).to_dict("records")}
     kalan = [(ayar, seed) for ayar, seed in isler
              if is_kimligi(ayar, seed) not in bitmisler]
+    bitmis_sayisi = len(isler) - len(kalan)
     if args.limit is not None:
         kalan = kalan[:args.limit]
 
     mod = f"aşama 2 — en iyi {args.top}" if args.top else "aşama 1 — tüm grid"
     print(f"\n  Mod        : {mod}")
     print(f"  Ayar       : {len(ayarlar)}   Seed: {args.seeds}   Parça: {args.parca}")
-    print(f"  İş         : {len(isler)} (bu parça)  →  bitmiş {len(isler) - len(kalan)}, "
-          f"çalışacak {len(kalan)}")
+    print(f"  İş         : {len(isler)} (bu parça)  →  bitmiş {bitmis_sayisi}, "
+          f"çalışacak {len(kalan)}"
+          + (f" (--limit {args.limit})" if args.limit is not None else ""))
     print(f"  Max epoch  : {args.epochs} (EarlyStopping patience {PATIENCE})")
     print(f"  CSV        : {csv_yolu}")
     if args.top:
-        print("\n  Seçilen ayarlar:")
+        n_asama1 = (sonuclari_oku(csv_yolu)["seed"] == args.seeds[0]).sum()
+        print(f"\n  Seçim ölçütü: seed {args.seeds[0]}'in {n_asama1} sonucu "
+              f"(aşama 1'de {len(ayarlari_sec_tum())} olmalı)")
+        print("  Seçilen ayarlar:")
         for ayar in ayarlar:
             print(f"    {ayar}")
     if not kalan:
