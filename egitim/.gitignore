@@ -1,3 +1,5 @@
 *.csv
 # Grid deneyi sonuçları makale için repoda tutulur
 !grid_sonuclari.csv
+# Arka planda çalışan eğitimlerin ekran çıktıları (sonuçlar CSV'de)
+*.log
